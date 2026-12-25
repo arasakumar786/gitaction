@@ -24,25 +24,25 @@ on:
         default: stop
 
       service_app:
-        description: Control APP Tomcat and Apache
+        description: APP Tomcat and Apache
         required: false
         type: boolean
         default: false
 
       service_api:
-        description: Control API Tomcat and Apache
+        description: API Tomcat and Apache
         required: false
         type: boolean
         default: false
 
       service_web:
-        description: Control WEB Tomcat and Apache
+        description: WEB Tomcat and Apache
         required: false
         type: boolean
         default: false
 
       service_discovery:
-        description: Control Discovery Tomcats
+        description: Discovery 2 Tomcats
         required: false
         type: boolean
         default: false

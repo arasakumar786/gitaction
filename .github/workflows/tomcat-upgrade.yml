@@ -1,275 +1,353 @@
-name: Tomcat Upgrade
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Upgrades the Apache Tomcat 10.1.x binary on BPOM servers.
-# Application WARs are NOT deployed here - keep using bpom-deploy.yml for that.
-#
-# Flow:  validate -> fetch-tomcat (download + checksum + PGP) -> upgrade (per host)
-# Login: Vault JWT -> ssh-agent key -> Vault-signed cert -> Autobahn jump host
-#        -> target host -> sudo -u mradmin   (same as bpom-deploy.yml)
-#
-# Modes:
-#   dry_run   preflight only; nothing on the server is changed
-#   upgrade   backup -> prepare -> switch symlink -> start -> health (auto rollback optional)
-#   rollback  restore the previous version recorded by the last upgrade
-#
-# Host scope (rolling / canary):
-#   first      only the first host in the Vault list
-#   remaining  every host except the first
-#   all        every host, one at a time, stop at the first failure
-# ─────────────────────────────────────────────────────────────────────────────
+name: BPOM Lower Patching
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: Target environment (prod-ho = production DR)
+        description: Target lower environment
         required: true
         type: choice
-        options: [dev, qa, qa2, staging, prod-ch, prod-ho]
+        options:
+          - dev
+          - qa
+          - qa2
+          - staging
         default: dev
-      role:
-        description: Server role to upgrade
+
+      operation:
+        description: Service operation
         required: true
         type: choice
-        options: [app, api, discovery, discovery_agent, syslog_listener, landingpage]
-        default: app
-      mode:
-        description: Operation
-        required: true
-        type: choice
-        options: [dry_run, upgrade, rollback]
-        default: dry_run
-      host_scope:
-        description: Which hosts of the role
-        required: true
-        type: choice
-        options: [first, remaining, all]
-        default: first
-      target_version:
-        description: Target Tomcat version, for example 10.1.57 (ignored for rollback)
+        options:
+          - stop
+          - start
+        default: stop
+
+      service_app:
+        description: Control APP Tomcat and Apache
         required: false
-        type: string
-      source_version:
-        description: Expected current version (optional safety check)
-        required: false
-        type: string
-      expected_sha512:
-        description: Optional SHA-512 of the target tar.gz from the Apache download page
-        required: false
-        type: string
-      change_ticket:
-        description: Change ticket (required for staging, prod-ch, prod-ho)
-        required: false
-        type: string
-      auto_rollback:
-        description: Automatically roll back the host if the switch or health check fails
-        required: true
-        type: boolean
-        default: true
-      allow_force_kill:
-        description: Allow kill -9 if Tomcat will not stop gracefully
-        required: true
         type: boolean
         default: false
-      health_base_url:
-        description: Base URL checked on each server (curl is run on the server itself)
-        required: true
+
+      service_api:
+        description: Control API Tomcat and Apache
+        required: false
+        type: boolean
+        default: false
+
+      service_web:
+        description: Control WEB Tomcat and Apache
+        required: false
+        type: boolean
+        default: false
+
+      service_discovery:
+        description: Control Discovery Tomcats
+        required: false
+        type: boolean
+        default: false
+
+      app_apache_site_dir:
+        description: APP Apache site directory
+        required: false
         type: string
-        default: http://localhost:8080
-      health_timeout_seconds:
-        description: How long to wait for the applications to come up
-        required: true
+
+      api_apache_site_dir:
+        description: API Apache site directory
+        required: false
         type: string
-        default: '420'
-      download_base:
-        description: Tomcat download base (use an internal mirror if the runner has no internet)
-        required: true
+
+      web_apache_site_dir:
+        description: WEB Apache site directory
+        required: false
         type: string
-        default: https://archive.apache.org/dist/tomcat/tomcat-10
+
+      discovery_agent_current_version:
+        description: Current discovery-agent version
+        required: false
+        type: string
+        default: "10.1.61"
 
 permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: bpom-service-${{ inputs.environment }}
+  cancel-in-progress: false
+
 env:
-  VAULT_ADDR: https://xsm-vault.sm.comcast.com
   AUTOBAHN_JUMP_SERVER: jump.autobahn.comcast.com
-  BASE_DIR: /app/platform/tomcat
-  LINK_NAME: tomcat
+  VAULT_ADDR: https://xsm-vault.sm.comcast.com
 
 jobs:
-  # ───────────────────────────────────────────────────────────────────────────
-  validate:
-    name: Validate request
+  service-control:
+    name: ${{ inputs.operation }} selected services on ${{ inputs.environment }}
     runs-on: comcast-ubuntu-latest
-    steps:
-      - name: Validate inputs
-        env:
-          MODE: ${{ inputs.mode }}
-          ENVIRONMENT: ${{ inputs.environment }}
-          TARGET_VERSION: ${{ inputs.target_version }}
-          SOURCE_VERSION: ${{ inputs.source_version }}
-          CHANGE_TICKET: ${{ inputs.change_ticket }}
-          HOST_SCOPE: ${{ inputs.host_scope }}
-          HEALTH_TIMEOUT: ${{ inputs.health_timeout_seconds }}
-        run: |
-          set -euo pipefail
-          ver_re='^10\.1\.[0-9]+$'
-          if [[ "$MODE" != "rollback" ]]; then
-            [[ "$TARGET_VERSION" =~ $ver_re ]] || { echo "::error::target_version must look like 10.1.57"; exit 1; }
-          fi
-          if [[ -n "$SOURCE_VERSION" && ! "$SOURCE_VERSION" =~ $ver_re ]]; then
-            echo "::error::source_version must look like 10.1.55"; exit 1
-          fi
-          [[ "$HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] || { echo "::error::health_timeout_seconds must be a number"; exit 1; }
-          case "$ENVIRONMENT" in
-            staging|prod-ch|prod-ho)
-              [[ -n "$CHANGE_TICKET" ]] || { echo "::error::change_ticket is required for $ENVIRONMENT"; exit 1; } ;;
-          esac
-          if [[ "$MODE" == "rollback" && "$HOST_SCOPE" == "all" && "$ENVIRONMENT" == prod-* ]]; then
-            echo "::warning::Rolling back ALL production hosts at once - make sure this is intended."
-          fi
-          echo "Request OK: env=$ENVIRONMENT role=${{ inputs.role }} mode=$MODE scope=$HOST_SCOPE target=${TARGET_VERSION:-n/a}"
+    environment: ${{ inputs.environment }}
 
-      - name: Fetch production access list from Vault
-        if: inputs.environment == 'prod-ch' || inputs.environment == 'prod-ho'
-        id: acl
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Retrieve lower-environment hosts and shared SSH configuration
         uses: hashicorp/vault-action@v3
         with:
           method: jwt
           path: jwt/ghactions
           url: ${{ env.VAULT_ADDR }}
           role: comcast-bpom_ghactions
-          exportEnv: false
+          exportEnv: true
+          ignoreMissingSecrets: true
           secrets: |
-            kv2/data/comcast-bpom/github-actions/deploy/common PROD_ALLOWED_USERS | PROD_ALLOWED_USERS
+            kv2/data/comcast-bpom/github-actions/tomcat/${{ inputs.environment }}/all APP_SSH_HOST | APP_SSH_HOST ;
+            kv2/data/comcast-bpom/github-actions/tomcat/${{ inputs.environment }}/all API_SSH_HOST | API_SSH_HOST ;
+            kv2/data/comcast-bpom/github-actions/tomcat/${{ inputs.environment }}/all WEB_SSH_HOST | WEB_SSH_HOST ;
+            kv2/data/comcast-bpom/github-actions/tomcat/${{ inputs.environment }}/all DISCOVERY_SSH_HOST | DISCOVERY_SSH_HOST ;
+            kv2/data/comcast-bpom/github-actions/deploy/common SSH_USER | SSH_USER ;
+            kv2/data/comcast-bpom/github-actions/deploy/common SSH_PORT | SSH_PORT ;
+            kv2/data/comcast-bpom/github-actions/deploy/common SSH_PRIVATE_KEY | SSH_PRIVATE_KEY ;
+            kv2/data/comcast-bpom/github-actions/deploy/common SSH_PRIVATE_KEY_PASSPHRASE | SSH_PRIVATE_KEY_PASSPHRASE ;
+            kv2/data/comcast-bpom/github-actions/deploy/common SSH_CERTIFICATE | SSH_CERTIFICATE
 
-      - name: Check the dispatcher is allowed for production
-        if: inputs.environment == 'prod-ch' || inputs.environment == 'prod-ho'
-        env:
-          ALLOWED_USERS_RAW: ${{ steps.acl.outputs.PROD_ALLOWED_USERS }}
-          ACTOR: ${{ github.actor }}
+      - name: Validate service selection and configuration
         run: |
           set -euo pipefail
-          [[ -n "$ALLOWED_USERS_RAW" ]] || { echo "::error::PROD_ALLOWED_USERS is not configured in Vault"; exit 1; }
-          IFS=', ' read -ra ALLOWED <<< "$ALLOWED_USERS_RAW"
-          for u in "${ALLOWED[@]}"; do
-            [[ "${u//[[:space:]]/}" == "$ACTOR" ]] && { echo "$ACTOR is authorized."; exit 0; }
-          done
-          echo "::error::$ACTOR is not authorized for production Tomcat changes."; exit 1
 
-  # ───────────────────────────────────────────────────────────────────────────
-  fetch-tomcat:
-    name: Download and verify Tomcat ${{ inputs.target_version }}
-    runs-on: comcast-ubuntu-latest
-    needs: validate
-    if: inputs.mode != 'rollback'
-    steps:
-      - name: Download, checksum and PGP verify
-        env:
-          TARGET_VERSION: ${{ inputs.target_version }}
-          DOWNLOAD_BASE: ${{ inputs.download_base }}
-          EXPECTED_SHA512: ${{ inputs.expected_sha512 }}
-        run: |
-          set -euo pipefail
-          BASE="${DOWNLOAD_BASE%/}"
-          F="apache-tomcat-${TARGET_VERSION}.tar.gz"
-          mkdir -p dist && cd dist
-          curl -fsSLO "${BASE}/v${TARGET_VERSION}/bin/${F}"
-          curl -fsSLO "${BASE}/v${TARGET_VERSION}/bin/${F}.sha512"
-          curl -fsSLO "${BASE}/v${TARGET_VERSION}/bin/${F}.asc"
-          curl -fsSL -o KEYS "https://downloads.apache.org/tomcat/tomcat-10/KEYS"
+          environment="${{ inputs.environment }}"
+          selected_groups=()
 
-          echo "== SHA-512 against the .sha512 published next to the archive =="
-          sha512sum -c "${F}.sha512"
-
-          if [[ -n "$EXPECTED_SHA512" ]]; then
-            actual=$(sha512sum "$F" | awk '{print tolower($1)}')
-            [[ "$actual" == "${EXPECTED_SHA512,,}" ]] \
-              || { echo "::error::SHA-512 does not match the expected_sha512 input"; exit 1; }
-            echo "SHA-512 matches the expected_sha512 input."
-          else
-            echo "::warning::expected_sha512 not supplied - relying on the checksum and signature published with the archive."
+          if [[ "${{ inputs.service_app }}" == "true" ]]; then
+            selected_groups+=(app)
           fi
 
-          echo "== PGP signature =="
-          export GNUPGHOME="$(mktemp -d)"
-          gpg --batch --quiet --import KEYS
-          gpg --batch --verify "${F}.asc" "${F}"
-          rm -f KEYS "${F}.asc"
-          ls -l
+          if [[ "${{ inputs.service_api }}" == "true" ]]; then
+            selected_groups+=(api)
+          fi
 
-      - name: Upload verified archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: tomcat-archive
-          path: dist/apache-tomcat-*.tar.gz*
-          retention-days: 3
-          if-no-files-found: error
+          if [[ "${{ inputs.service_web }}" == "true" ]]; then
+            selected_groups+=(web)
+          fi
 
-  # ───────────────────────────────────────────────────────────────────────────
-  upgrade:
-    name: ${{ inputs.mode }} ${{ inputs.role }} (${{ inputs.environment }}, ${{ inputs.host_scope }})
-    runs-on: comcast-ubuntu-latest
-    needs: [validate, fetch-tomcat]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.fetch-tomcat.result == 'success' || inputs.mode == 'rollback') }}
-    environment: ${{ inputs.environment }}      # GitHub environment reviewers approve here
-    concurrency:
-      group: tomcat-upgrade-${{ inputs.environment }}-${{ inputs.role }}
-      cancel-in-progress: false
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
+          if [[ "${{ inputs.service_discovery }}" == "true" ]]; then
+            selected_groups+=(discovery)
+          fi
 
-      - name: Server login (Vault -> ssh-agent -> certificate)
-        uses: ./.github/actions/autobahn-ssh
-        with:
-          environment: ${{ inputs.environment }}
-          host-key: ${{ fromJSON('{"app":"APP_SSH_HOST","api":"API_SSH_HOST","discovery":"DISCOVERY_SSH_HOST","discovery_agent":"DISCOVERY_AGENT_SSH_HOST","syslog_listener":"SYSLOG_LISTENER_SSH_HOST","landingpage":"LANDINGPAGE_SSH_HOST"}')[inputs.role] }}
+          if [[ "${#selected_groups[@]}" -eq 0 ]]; then
+            echo "::error::Select at least one service"
+            exit 1
+          fi
 
-      - name: Resolve target hosts
-        env:
-          HOST_SCOPE: ${{ inputs.host_scope }}
+          case "$environment" in
+            dev)
+              allowed_groups="app api"
+              ;;
+
+            qa|qa2)
+              allowed_groups="app api discovery"
+              ;;
+
+            staging)
+              allowed_groups="app api web discovery"
+              ;;
+
+            *)
+              echo "::error::Unsupported lower environment: $environment"
+              exit 1
+              ;;
+          esac
+
+          for group in "${selected_groups[@]}"; do
+            if [[ " $allowed_groups " != *" $group "* ]]; then
+              echo "::error::Service '$group' is not available in '$environment'"
+              exit 1
+            fi
+          done
+
+          [[ -n "${SSH_USER:-}" ]] || {
+            echo "::error::SSH_USER is missing"
+            exit 1
+          }
+
+          [[ -n "${SSH_PRIVATE_KEY:-}" ]] || {
+            echo "::error::SSH_PRIVATE_KEY is missing"
+            exit 1
+          }
+
+          [[ -n "${SSH_CERTIFICATE:-}" ]] || {
+            echo "::error::SSH_CERTIFICATE is missing"
+            exit 1
+          }
+
+          for group in "${selected_groups[@]}"; do
+            case "$group" in
+              app)
+                [[ -n "${APP_SSH_HOST:-}" ]] || {
+                  echo "::error::APP_SSH_HOST is missing"
+                  exit 1
+                }
+                ;;
+
+              api)
+                [[ -n "${API_SSH_HOST:-}" ]] || {
+                  echo "::error::API_SSH_HOST is missing"
+                  exit 1
+                }
+                ;;
+
+              web)
+                [[ -n "${WEB_SSH_HOST:-}" ]] || {
+                  echo "::error::WEB_SSH_HOST is missing"
+                  exit 1
+                }
+                ;;
+
+              discovery)
+                [[ -n "${DISCOVERY_SSH_HOST:-}" ]] || {
+                  echo "::error::DISCOVERY_SSH_HOST is missing"
+                  exit 1
+                }
+                ;;
+            esac
+          done
+
+          selected_limit="$(IFS=,; echo "${selected_groups[*]}")"
+
+          echo "Selected environment: $environment"
+          echo "Selected services: ${selected_groups[*]}"
+          echo "Ansible limit: $selected_limit"
+
+          echo "SELECTED_LIMIT=$selected_limit" >> "$GITHUB_ENV"
+
+      - name: Configure Autobahn SSH client
         run: |
           set -euo pipefail
-          IFS=',' read -ra RAW <<< "$BPOMVAULT_SSH_HOST"
-          ALL=()
-          for h in "${RAW[@]}"; do h="$(echo "$h" | xargs)"; [[ -n "$h" ]] && ALL+=("$h"); done
-          [[ ${#ALL[@]} -gt 0 ]] || { echo "::error::No hosts found in Vault for this role/environment"; exit 1; }
-          case "$HOST_SCOPE" in
-            first)     SEL=("${ALL[0]}") ;;
-            remaining) SEL=("${ALL[@]:1}") ;;
-            all)       SEL=("${ALL[@]}") ;;
-          esac
-          [[ ${#SEL[@]} -gt 0 ]] || { echo "::error::Scope '$HOST_SCOPE' selects no hosts (role has ${#ALL[@]} host)"; exit 1; }
-          printf '%s\n' "${SEL[@]}" > "$RUNNER_TEMP/hosts.txt"
-          echo "Hosts selected (${#SEL[@]} of ${#ALL[@]}):"; sed 's/^/  - /' "$RUNNER_TEMP/hosts.txt"
 
-      - name: Download verified Tomcat archive
-        if: inputs.mode != 'rollback'
-        uses: actions/download-artifact@v4
-        with:
-          name: tomcat-archive
-          path: dist
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
 
-      - name: Run rollout
+          normalized_key="${SSH_PRIVATE_KEY//\\n/$'\n'}"
+          printf '%s\n' "$normalized_key" |
+            tr -d '\r' > ~/.ssh/id_rsa-atb-svc
+          chmod 600 ~/.ssh/id_rsa-atb-svc
+
+          printf '%s\n' "$SSH_CERTIFICATE" |
+            tr -d '\r' > ~/.ssh/id_rsa-atb-svc-cert.pub
+          chmod 600 ~/.ssh/id_rsa-atb-svc-cert.pub
+
+          eval "$(ssh-agent -s)"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+
+          printf '#!/bin/sh\nprintf "%%s\\n" "$SSH_PRIVATE_KEY_PASSPHRASE"\n' \
+            > ~/.ssh/askpass.sh
+          chmod 700 ~/.ssh/askpass.sh
+
+          SSH_ASKPASS=~/.ssh/askpass.sh \
+          SSH_ASKPASS_REQUIRE=force \
+          DISPLAY=:0 \
+          ssh-add ~/.ssh/id_rsa-atb-svc < /dev/null
+
+          rm -f ~/.ssh/askpass.sh
+
+          ssh-add -l
+          ssh-keygen -Lf ~/.ssh/id_rsa-atb-svc-cert.pub > /dev/null
+
+      - name: Install Ansible and create runtime inventory
+        working-directory: ansible
+        run: |
+          set -euo pipefail
+
+          python3 -m pip install --user ansible-core
+
+          : > inventory/runtime.ini
+
+          add_hosts() {
+            local group="$1"
+            local host_list="${2:-}"
+            local host_index=0
+
+            printf '[%s]\n' "$group" >> inventory/runtime.ini
+
+            IFS=',' read -ra hosts <<< "$host_list"
+
+            for host in "${hosts[@]}"; do
+              host="$(
+                printf '%s' "$host" |
+                  sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+              )"
+
+              [[ -n "$host" ]] || continue
+
+              host_index=$((host_index + 1))
+
+              printf '%s-%s ansible_host=%s\n' \
+                "$group" \
+                "$host_index" \
+                "$host" >> inventory/runtime.ini
+
+              ssh-keyscan \
+                -p "${SSH_PORT:-22}" \
+                -H "$host" >> ~/.ssh/known_hosts 2>/dev/null || true
+            done
+          }
+
+          add_hosts app "${APP_SSH_HOST:-}"
+          add_hosts api "${API_SSH_HOST:-}"
+          add_hosts web "${WEB_SSH_HOST:-}"
+          add_hosts discovery "${DISCOVERY_SSH_HOST:-}"
+
+          ssh-keyscan \
+            -p "${SSH_PORT:-22}" \
+            -H "$AUTOBAHN_JUMP_SERVER" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          printf '\n[all:vars]\n' >> inventory/runtime.ini
+          printf 'ansible_user=%s\n' "$SSH_USER" >> inventory/runtime.ini
+          printf 'ansible_port=%s\n' "${SSH_PORT:-22}" >> inventory/runtime.ini
+
+          echo "Runtime inventory groups and hosts:"
+          awk '
+            /^\[all:vars\]/{ exit }
+            /^\[/{ print; next }
+            NF { print "  " $1 " -> " $2 }
+          ' inventory/runtime.ini
+
+      - name: Run selected service operation
+        working-directory: ansible
         env:
-          MODE: ${{ inputs.mode }}
-          ROLE: ${{ inputs.role }}
-          ENVIRONMENT: ${{ inputs.environment }}
-          TARGET_VERSION: ${{ inputs.target_version }}
-          SOURCE_VERSION: ${{ inputs.source_version }}
-          AUTO_ROLLBACK: ${{ inputs.auto_rollback }}
-          ALLOW_FORCE_KILL: ${{ inputs.allow_force_kill }}
-          HEALTH_BASE_URL: ${{ inputs.health_base_url }}
-          HEALTH_TIMEOUT: ${{ inputs.health_timeout_seconds }}
-          CHANGE_TICKET: ${{ inputs.change_ticket }}
-          HOSTS_FILE: ${{ runner.temp }}/hosts.txt
-        run: bash scripts/run-rollout.sh
+          ANSIBLE_SSH_USETTY: "false"
+        run: |
+          set -euo pipefail
 
-      - name: Remove SSH material
+          SSH_CERT="$HOME/.ssh/id_rsa-atb-svc-cert.pub"
+
+          export ANSIBLE_SSH_ARGS="-o RequestTTY=no -o BatchMode=yes -o CertificateFile=${SSH_CERT} -o StrictHostKeyChecking=accept-new -o ProxyCommand='ssh -T -qx -o RequestTTY=no -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o CertificateFile=${SSH_CERT} svcAutobahn@${AUTOBAHN_JUMP_SERVER} -W %h:%p'"
+
+          extra_vars=(
+            --extra-vars "app_apache_site_dir=${{ inputs.app_apache_site_dir }}"
+            --extra-vars "api_apache_site_dir=${{ inputs.api_apache_site_dir }}"
+            --extra-vars "web_apache_site_dir=${{ inputs.web_apache_site_dir }}"
+            --extra-vars "discovery_agent_current_version=${{ inputs.discovery_agent_current_version }}"
+          )
+
+          if [[ "${{ inputs.operation }}" == "stop" ]]; then
+            playbook="playbooks/tomcat_service_stop.yml"
+          else
+            playbook="playbooks/tomcat_service_start.yml"
+          fi
+
+          echo "Running playbook: $playbook"
+          echo "Applying Ansible limit: $SELECTED_LIMIT"
+
+          "$HOME/.local/bin/ansible-playbook" \
+            -i inventory/runtime.ini \
+            --limit "$SELECTED_LIMIT" \
+            "${extra_vars[@]}" \
+            "$playbook"
+
+      - name: Cleanup SSH keys and certificate
         if: always()
         run: |
-          [[ -n "${SSH_AGENT_PID:-}" ]] && kill "$SSH_AGENT_PID" 2>/dev/null || true
-          rm -rf ~/.ssh/id_rsa-atb-svc ~/.ssh/id_rsa-atb-svc.pub ~/.ssh/id_rsa-atb-svc-cert.pub ~/.ssh/askpass.sh
+          rm -f ~/.ssh/id_rsa-atb-svc
+          rm -f ~/.ssh/id_rsa-atb-svc.pub
+          rm -f ~/.ssh/id_rsa-atb-svc-cert.pub
